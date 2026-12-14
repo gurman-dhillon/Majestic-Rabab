@@ -1,0 +1,711 @@
+diff -ruN orig/DEPLOY.md fixed/DEPLOY.md
+--- orig/DEPLOY.md	2026-12-14 10:50:31.360019482 +0530
++++ fixed/DEPLOY.md	2026-12-14 10:55:26.492425636 +0530
+@@ -9,7 +9,7 @@
+ 1. Create a free account at render.com. Sign in with GitHub.
+ 2. Click New, then Blueprint. Pick your repository. Render reads `render.yaml`.
+ 3. Render will ask for the secret values below. Fill in each one.
+-   - ADMIN_PASSWORD: the owner login password. At least 8 characters.
++   - ADMIN_PASSWORD: the owner login password. At least 8 characters. It only sets the owner login the first time the app starts. To change it later, log in and use My account.
+    - RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET: from Razorpay (test keys first).
+    - RAZORPAY_WEBHOOK_SECRET: a long random text you make up. You'll type the same text in Razorpay.
+ 4. Click Apply. Wait for the status to say Live. You get a link like `https://majestic-rabab-counter.onrender.com`.
+@@ -32,21 +32,22 @@
+ - Tables: add items, send to kitchen, take payment.
+ - Send UPI or card link: copies a link for the customer. Razorpay confirms it and the bill closes itself.
+ - Cash or machine payments: record them with the method and reference.
+-- Kitchen: sees tickets and taps Done.
++- Kitchen: sees tickets and taps Done. Pressing Send to kitchen again only sends items added since the last send, so nothing is cooked twice.
+ - Reports: today's totals and a CSV download.
+ 
+ ## Things to know
+ - If the internet drops, the app stops taking orders. Keep paper slips as backup.
+ - Refunds are not built yet. Do them in the Razorpay dashboard for now.
+-- Bills paid after a table was closed are flagged for staff to check.
++- Bills paid after a table was closed are flagged for staff to check. Payments above the amount due are flagged the same way.
++- The app keeps all data in one file, data.json, on the Render disk. If that file is damaged the app will not start, so it never overwrites the data. Restore the file from a backup. Download the CSV reports regularly as a copy of the day's figures.
+ 
+-## 4. Bookings and customers
++## 6. Bookings and customers
+ - Website bookings arrive under Bookings in the staff app, sorted into New, Today, Upcoming, Large parties and Closed.
+ - Each booking, and each paid bill linked to a guest, is saved against the customer's phone number, so one guest is one record.
+ - Link a guest to a table from the Guest box in the order panel. The visit and spend are counted when the bill is fully paid.
+ - End of day: open Bookings and tap Download today's bookings, and open Customers and tap Download all customers. Both are CSV files.
+ 
+-## 5. Staff logins and roles
++## 7. Staff logins and roles
+ - Owner: everything, including staff logins.
+ - Manager: admin dashboard, tables, bookings, customers, inventory, reports. Approves overrides and discounts.
+ - Cashier (billing1, billing2): tables, bills, payments, bookings, customers, reports.
+diff -ruN orig/README.md fixed/README.md
+--- orig/README.md	1970-01-01 05:30:00.000000000 +0530
++++ fixed/README.md	2026-12-14 10:55:26.492253590 +0530
+@@ -0,0 +1,41 @@
++# Majestic Rabab counter
++
++Counter, kitchen, billing, bookings and customer system for Majestic Rabab. One Node.js server with no npm dependencies, a single JSON data file, and two pages: the public site (`/`) and the staff app (`/admin`).
++
++See `DEPLOY.md` for going live on Render and connecting Razorpay.
++
++## Run locally
++
++Needs Node.js 18 or newer.
++
++```sh
++ADMIN_PASSWORD='choose-a-long-password' node server.js
++```
++
++Then open http://localhost:3000 for the site and http://localhost:3000/admin for staff. Log in as `owner` with that password.
++
++Data is saved to `data/data.json` unless `DATA_DIR` is set.
++
++## Environment variables
++
++| Name | Purpose |
++| --- | --- |
++| `ADMIN_PASSWORD` | Password for the `owner` login. Used only when the app starts with no users. |
++| `DATA_DIR` | Folder for `data.json`. Defaults to `./data`. On Render this is `/var/data`. |
++| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Razorpay API keys for payment links. |
++| `RAZORPAY_WEBHOOK_SECRET` | Must match the secret set on the Razorpay webhook. |
++| `PORT` | Optional. Defaults to 3000. |
++
++## Tests
++
++```sh
++npm test
++```
++
++The tests start the server on free ports with temporary data folders. They cover kitchen tickets, sessions, booking and customer rules, CSV safety, roles, payment webhooks, and refusing to start on a damaged data file.
++
++## Notes
++
++- A damaged `data.json` stops the server rather than being overwritten. Restore it from a backup.
++- Behind a proxy (such as Render), client addresses are read from the last `X-Forwarded-For` entry for rate limits and login lockouts.
++- Refunds are not built. Do them in the Razorpay dashboard.
+diff -ruN orig/package.json fixed/package.json
+--- orig/package.json	2026-12-14 10:50:31.359860286 +0530
++++ fixed/package.json	2026-12-14 10:55:26.492308360 +0530
+@@ -1,9 +1,12 @@
+ {
+   "name": "majestic-rabab-counter",
+-  "version": "1.0.0",
++  "version": "1.0.1",
+   "private": true,
+   "description": "Counter, kitchen and billing system for Majestic Rabab",
+   "main": "server.js",
+-  "scripts": { "start": "node server.js" },
++  "scripts": {
++    "start": "node server.js",
++    "test": "node --test"
++  },
+   "engines": { "node": ">=18" }
+ }
+diff -ruN orig/server.js fixed/server.js
+--- orig/server.js	2026-12-14 10:50:31.357222609 +0530
++++ fixed/server.js	2026-12-14 10:55:26.493840400 +0530
+@@ -45,8 +45,20 @@
+ }
+ 
+ function loadDb() {
+-  try { return Object.assign(freshDb(), JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'))); }
+-  catch (e) { return freshDb(); }
++  let raw;
++  try { raw = fs.readFileSync(DATA_FILE, 'utf8'); }
++  catch (e) { if (e.code === 'ENOENT') return freshDb(); throw e; }
++  // A corrupt file must stop the server. Falling back to an empty database here
++  // would let the next save() overwrite every order, bill and booking on disk.
++  let parsed;
++  try { parsed = JSON.parse(raw); }
++  catch (e) { throw new Error('data.json is corrupt (' + e.message + '). Restore it from a backup before starting. The server will not overwrite it.'); }
++  const db = Object.assign(freshDb(), parsed);
++  // Older items have no "sent" count. Work it out from the table's kitchen flag once.
++  db.tables.forEach(t => t.items.forEach(i => {
++    if (typeof i.sent !== 'number') i.sent = t.kotSent ? i.q : 0;
++  }));
++  return db;
+ }
+ let db = loadDb();
+ 
+@@ -97,9 +109,19 @@
+   const s = sid && sessions.get(sid);
+   if (!s) return null;
+   if (s.exp < Date.now()) { sessions.delete(sid); return null; }
++  // Use the login as it is now. A deleted user, or one whose role changed, must not keep old access.
++  const u = db.users.find(x => x.username === s.username);
++  if (!u) { sessions.delete(sid); return null; }
++  s.role = u.role;
+   s.exp = Date.now() + SESSION_MS;
+   return s;
+ }
++// Sign a user out everywhere, optionally keeping the session making the request.
++function dropSessions(username, keepSid) {
++  for (const [sid, s] of sessions) {
++    if (s.username === username && sid !== keepSid) sessions.delete(sid);
++  }
++}
+ 
+ // ---------- billing helpers ----------
+ function tableTotals(t) {
+@@ -136,10 +158,11 @@
+ }
+ 
+ function stateFor(user) {
++  const seesGuests = user.role !== 'kitchen'; // the kitchen screen never needs a guest's phone number
+   return {
+     user: { username: user.username, role: user.role },
+     menu: db.menu,
+-    tables: db.tables.map(t => ({ id: t.id, items: t.items, svc: t.svc, disc: t.disc, payments: t.payments, customerPhone: t.customerPhone || null, customerName: t.customerName || null, status: t.items.length ? 'open' : 'free', totals: tableTotals(t) })),
++    tables: db.tables.map(t => ({ id: t.id, items: t.items, svc: t.svc, disc: t.disc, payments: t.payments, customerPhone: seesGuests ? (t.customerPhone || null) : null, customerName: seesGuests ? (t.customerName || null) : null, status: t.items.length ? 'open' : 'free', totals: tableTotals(t) })),
+     kots: db.kots.filter(k => !k.done),
+     today: summary(today()),
+     users: user.role === 'owner' ? db.users.map(u => ({ username: u.username, role: u.role })) : undefined,
+@@ -175,35 +198,48 @@
+   return link;
+ }
+ 
++// Money received with no open bill to settle it against. Recorded so staff can refund or match it.
++function recordUnmatchedPayment(tableId, amount, payRef, linkId, note) {
++  db.sales.push({
++    date: today(), table: tableId, total: amount,
++    payments: [{ m: 'Payment link', amt: amount, ref: payRef || linkId }],
++    closed: nowIso(), by: 'razorpay', note,
++  });
++}
++
+ function applyLinkPaid(linkId, amountRupees, payRef) {
+   const link = db.links.find(l => l.id === linkId);
+   if (!link || link.status === 'paid') return;
+   link.status = 'paid';
+   link.paidAt = nowIso();
+   const t = tableById(link.table);
+-  if (t && t.items.length) {
+-    t.payments.push({ m: 'Payment link', amt: amountRupees, ref: payRef || link.id, at: nowIso() });
++  const due = t && t.items.length ? tableTotals(t).due : 0;
++  if (due > 0) {
++    // A link was made for the bill as it stood then. If items were added or cash was taken
++    // since, never apply more than what is still due. Any excess goes to staff to check.
++    const applied = Math.min(amountRupees, due);
++    t.payments.push({ m: 'Payment link', amt: applied, ref: payRef || link.id, at: nowIso() });
+     settleIfPaid(t, 'razorpay');
++    if (amountRupees > applied) {
++      recordUnmatchedPayment(link.table, amountRupees - applied, payRef, link.id, 'Paid more than the bill still due. Please check and refund the difference.');
++    }
+   } else {
+     // Customer paid after the bill was already closed. Record it so staff can check.
+-    db.sales.push({
+-      date: today(), table: link.table, total: amountRupees,
+-      payments: [{ m: 'Payment link', amt: amountRupees, ref: payRef || link.id }],
+-      closed: nowIso(), by: 'razorpay', note: 'Paid after bill was closed. Please check.',
+-    });
++    recordUnmatchedPayment(link.table, amountRupees, payRef, link.id, 'Paid after bill was closed. Please check.');
+   }
+ }
+ 
+ async function razorpayWebhook(req, res) {
+   if (!RZP_WEBHOOK_SECRET) return send(res, 500, { error: 'Webhook secret not set' });
+-  const raw = await readBody(req, 2e6);
++  // Verify the signature over the exact bytes Razorpay sent, not a re-decoded string.
++  const raw = await readRaw(req, 2e6);
+   const sig = String(req.headers['x-razorpay-signature'] || '');
+   const expected = crypto.createHmac('sha256', RZP_WEBHOOK_SECRET).update(raw).digest('hex');
+   const ok = sig.length === expected.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+   if (!ok) return send(res, 400, { error: 'Bad signature' });
+   const eventId = req.headers['x-razorpay-event-id'];
+   if (eventId && db.seenEvents.includes(eventId)) return send(res, 200, { ok: true, duplicate: true });
+-  const ev = JSON.parse(raw);
++  const ev = JSON.parse(raw.toString('utf8'));
+   if (ev.event === 'payment_link.paid') {
+     const pl = ev.payload.payment_link.entity;
+     const pay = ev.payload.payment && ev.payload.payment.entity;
+@@ -215,20 +251,34 @@
+ }
+ 
+ // ---------- HTTP plumbing ----------
+-function readBody(req, limit = 1e6) {
++// Collect raw bytes. Decoding each chunk separately garbles multi-byte text
++// (Gurmukhi, Devanagari) when a chunk boundary falls inside a character.
++function readRaw(req, limit = 1e6) {
+   return new Promise((resolve, reject) => {
+-    let data = '';
++    const chunks = [];
++    let size = 0;
+     req.on('data', c => {
+-      data += c;
+-      if (data.length > limit) { reject(new Error('Request too large')); req.destroy(); }
++      size += c.length;
++      if (size > limit) { req.destroy(); return reject(httpError(413, 'Request too large')); }
++      chunks.push(c);
+     });
+-    req.on('end', () => resolve(data));
++    req.on('end', () => resolve(Buffer.concat(chunks)));
+     req.on('error', reject);
+   });
+ }
+ async function readJson(req) {
+-  const raw = await readBody(req);
+-  return raw ? JSON.parse(raw) : {};
++  const raw = (await readRaw(req)).toString('utf8');
++  if (!raw) return {};
++  try { return JSON.parse(raw); }
++  catch (e) { throw httpError(400, 'Request body is not valid JSON'); }
++}
++// Behind Render's proxy every request shares the proxy's socket address, so rate limits
++// and lockouts would hit everyone at once. Render appends the real client address as the
++// last X-Forwarded-For entry; earlier entries can be forged by the client, so ignore them.
++function clientIp(req) {
++  const xff = String(req.headers['x-forwarded-for'] || '');
++  const parts = xff.split(',').map(s => s.trim()).filter(Boolean);
++  return parts.length ? parts[parts.length - 1] : req.socket.remoteAddress;
+ }
+ function send(res, code, body, headers = {}) {
+   const isText = typeof body === 'string';
+@@ -300,7 +350,10 @@
+   if (!OCCASIONS.includes(occasion)) throw httpError(400, 'Choose an occasion.');
+ 
+   const at = nowIso();
+-  const c = upsertCustomer(phone, name, at);
++  // Anyone can submit this public form with any phone number. Only set the name on a new
++  // customer, so a stranger cannot rename an existing guest's record.
++  const known = db.customers.some(x => x.phone === phone);
++  const c = upsertCustomer(phone, known ? null : name, at);
+   c.reservations += 1;
+   const booking = {
+     id: 'B' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+@@ -319,7 +372,18 @@
+   r.history.push({ from: r.status, to: status, by, at: nowIso() });
+   r.status = status;
+ }
+-function csvCell(v) { const s = String(v == null ? '' : v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
++// Guests type names into the public booking form, and staff open these files in spreadsheets.
++// A cell starting with = + - @ or a tab/CR can run as a formula, so neutralise it first.
++function csvSafe(v) {
++  const s = String(v == null ? '' : v);
++  return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
++}
++function csvCell(v) { const s = csvSafe(v); return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
++function dateParam(url) {
++  const d = url.searchParams.get('date') || today();
++  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw httpError(400, 'Date must look like 2026-12-14');
++  return d;
++}
+ function csvOf(rows, cols) {
+   return [cols.map(c => c[0]).join(',')].concat(rows.map(r => cols.map(c => csvCell(c[1](r))).join(','))).join('\n') + '\n';
+ }
+@@ -347,7 +411,7 @@
+   const url = new URL(req.url, 'http://localhost');
+   const p = url.pathname;
+   const m = req.method;
+-  const ip = req.socket.remoteAddress;
++  const ip = clientIp(req);
+ 
+   if (m === 'GET' && (p === '/' || p === '/index.html')) return sendHtml(res, path.join(__dirname, 'public', 'index.html'));
+   if (m === 'GET' && ['/admin', '/admin/', '/admin.html', '/staff', '/staff/'].includes(p)) return sendHtml(res, path.join(__dirname, 'public', 'admin.html'));
+@@ -421,7 +485,9 @@
+       const qty = num(b.qty || 1, 1, 20);
+       const note = cleanText(b.note, 60);
+       const ex = t.items.find(i => i.n === menuItem.n);
+-      if (ex) ex.q += qty; else t.items.push({ n: menuItem.n, p: menuItem.p, q: qty, note });
++      // A kitchen punch goes to the kitchen at once, so these units count as sent.
++      if (ex) { ex.q += qty; ex.sent = (ex.sent || 0) + qty; }
++      else t.items.push({ n: menuItem.n, p: menuItem.p, q: qty, note, sent: qty });
+       db.kots.push({ id: db.nextKotId++, table: t.id, at: nowIso(), done: false, by: user.username, items: [{ n: menuItem.n, q: qty, note }] });
+       t.kotSent = true;
+       save();
+@@ -471,7 +537,7 @@
+     if (m === 'GET' && p === '/api/export.csv') {
+       need(user, 'owner', 'manager', 'cashier', 'crm');
+       const type = url.searchParams.get('type');
+-      const date = url.searchParams.get('date') || today();
++      const date = dateParam(url);
+       let body;
+       if (type === 'bookings') {
+         body = csvOf(db.reservations.filter(r => r.date === date), [
+@@ -521,12 +587,13 @@
+         const menuItem = db.menu.find(x => x.id === Number(b.menuId));
+         if (!menuItem) throw httpError(404, 'No such menu item');
+         const ex = t.items.find(i => i.n === menuItem.n);
+-        if (ex) ex.q++; else t.items.push({ n: menuItem.n, p: menuItem.p, q: 1, note: '' });
++        if (ex) ex.q++; else t.items.push({ n: menuItem.n, p: menuItem.p, q: 1, note: '', sent: 0 });
+       } else if (action === 'qty') {
+         const it = t.items[num(b.idx, 0)];
+         if (!it) throw httpError(404, 'No such item');
+         it.q += num(b.delta, -1, 1);
+         if (it.q < 1) t.items.splice(t.items.indexOf(it), 1);
++        else if (it.sent > it.q) it.sent = it.q; // cannot have more sent to the kitchen than ordered
+       } else if (action === 'remove') {
+         const it = t.items[num(b.idx, 0)];
+         if (it) t.items.splice(t.items.indexOf(it), 1);
+@@ -538,11 +605,17 @@
+       } else if (action === 'discount') {
+         t.disc = num(b.amount, 0);
+       } else if (action === 'kot') {
+-        if (!t.items.length) throw httpError(400, 'Nothing to send');
++        // Send only what the kitchen has not seen yet. Sending the whole table again
++        // cooked every dish twice.
++        const fresh = t.items
++          .map(i => ({ n: i.n, q: i.q - (i.sent || 0), note: i.note, item: i }))
++          .filter(x => x.q > 0);
++        if (!fresh.length) throw httpError(400, 'Nothing new to send to the kitchen');
+         db.kots.push({
+           id: db.nextKotId++, table: t.id, at: nowIso(), done: false, by: user.username,
+-          items: t.items.map(i => ({ n: i.n, q: i.q, note: i.note })),
++          items: fresh.map(x => ({ n: x.n, q: x.q, note: x.note })),
+         });
++        fresh.forEach(x => { x.item.sent = x.item.q; });
+         t.kotSent = true;
+       } else if (action === 'cash') {
+         if (!t.items.length) throw httpError(400, 'No bill open on this table');
+@@ -567,6 +640,7 @@
+ 
+     const km = p.match(/^\/api\/kots\/(\d+)\/done$/);
+     if (m === 'POST' && km) {
++      need(user, 'owner', 'manager', 'cashier', 'kitchen');
+       const k = db.kots.find(x => x.id === Number(km[1]));
+       if (!k) throw httpError(404, 'No such ticket');
+       k.done = true; k.doneAt = nowIso();
+@@ -576,10 +650,10 @@
+ 
+     if (m === 'GET' && p === '/api/report.csv') {
+       need(user, 'owner', 'manager', 'cashier', 'crm');
+-      const date = url.searchParams.get('date') || today();
++      const date = dateParam(url);
+       const rows = [['date', 'table', 'method', 'amount', 'reference', 'note']];
+       db.sales.filter(s => s.date === date).forEach(s => s.payments.forEach(pm => rows.push([s.date, 'T' + s.table, pm.m, pm.amt, pm.ref || '', s.note || ''])));
+-      const csv = rows.map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\n');
++      const csv = rows.map(r => r.map(v => '"' + csvSafe(v).replace(/"/g, '""') + '"').join(',')).join('\n');
+       return send(res, 200, csv, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="sales-${date}.csv"` });
+     }
+ 
+@@ -615,6 +689,7 @@
+       const target = db.users.find(u => u.username === name);
+       if (target && target.role === 'owner' && owners <= 1) throw httpError(400, 'Keep at least one owner');
+       db.users = db.users.filter(u => u.username !== name);
++      dropSessions(name);
+       save();
+       return send(res, 200, stateFor(user));
+     }
+@@ -625,6 +700,7 @@
+       if (!me || !checkPassword(String(b.old || ''), me.pw)) throw httpError(400, 'Current password is wrong');
+       if (String(b.new || '').length < 8) throw httpError(400, 'New password must be at least 8 characters');
+       me.pw = hashPassword(String(b.new));
++      dropSessions(me.username, cookieValue(req, 'sid')); // other devices must log in with the new password
+       save();
+       return send(res, 200, { ok: true });
+     }
+@@ -638,6 +714,10 @@
+ 
+ const server = http.createServer((req, res) => {
+   handle(req, res).catch(err => {
++    if (err && Number.isInteger(err.code) && err.code < 500) {
++      if (!res.headersSent) send(res, err.code, { error: err.message });
++      return;
++    }
+     console.error(err);
+     if (!res.headersSent) send(res, 500, { error: 'Server error' });
+   });
+diff -ruN orig/tests/server.test.js fixed/tests/server.test.js
+--- orig/tests/server.test.js	1970-01-01 05:30:00.000000000 +0530
++++ fixed/tests/server.test.js	2026-12-14 10:55:26.492104351 +0530
+@@ -0,0 +1,302 @@
++'use strict';
++// Regression tests for the counter server. Run with: npm test
++// Uses only Node's built-in test runner (Node 18 or newer). Each test starts its own server on
++// a free port with its own temporary data folder.
++
++const { test, before, after } = require('node:test');
++const assert = require('node:assert/strict');
++const { spawn } = require('node:child_process');
++const crypto = require('node:crypto');
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const net = require('node:net');
++
++const APP = path.join(__dirname, '..', 'server.js');
++const OWNER_PW = 'ownerpass123';
++const CASHIER_PW = 'cashpass123';
++const roots = [];
++
++function freePort() {
++  return new Promise((resolve, reject) => {
++    const s = net.createServer();
++    s.unref();
++    s.on('error', reject);
++    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
++  });
++}
++
++function makeDataDir() {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rabab-test-'));
++  roots.push(dir);
++  return dir;
++}
++
++async function startServer(dataDir, extraEnv = {}) {
++  const port = await freePort();
++  const child = spawn(process.execPath, [APP], {
++    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, ADMIN_PASSWORD: OWNER_PW, ...extraEnv },
++    stdio: ['ignore', 'pipe', 'pipe'],
++  });
++  let stderr = '';
++  child.stderr.on('data', d => { stderr += d; });
++  const base = `http://127.0.0.1:${port}`;
++  const exited = new Promise(resolve => child.on('exit', code => resolve(code)));
++  // Wait until the server answers, or until it exits (for example on a corrupt data file).
++  for (let i = 0; i < 100; i++) {
++    if (child.exitCode !== null) break;
++    try { await fetch(base + '/api/me'); break; } catch (e) { await new Promise(r => setTimeout(r, 50)); }
++  }
++  return {
++    base, child, exited, stderr: () => stderr,
++    stop: () => { if (child.exitCode === null) child.kill(); return exited; },
++  };
++}
++
++async function call(srv, method, url, body, cookie) {
++  const r = await fetch(srv.base + url, {
++    method,
++    headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
++    body: body === undefined ? undefined : JSON.stringify(body),
++  });
++  const text = await r.text();
++  let json = null;
++  try { json = JSON.parse(text); } catch (e) { /* plain text responses such as CSV */ }
++  const setCookie = r.headers.get('set-cookie');
++  return { status: r.status, json, text, cookie: setCookie ? setCookie.split(';')[0] : null };
++}
++
++async function login(srv, username, password) {
++  const r = await call(srv, 'POST', '/api/login', { username, password });
++  assert.equal(r.status, 200, 'login should succeed for ' + username);
++  return r.cookie;
++}
++
++async function ownerServer(extraEnv) {
++  const dir = makeDataDir();
++  const srv = await startServer(dir, extraEnv);
++  const owner = await login(srv, 'owner', OWNER_PW);
++  return { srv, dir, owner };
++}
++
++after(() => { for (const d of roots) fs.rmSync(d, { recursive: true, force: true }); });
++
++// ---------- kitchen tickets ----------
++
++test('sending to the kitchen twice does not cook the order twice', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/tables/1/add', { menuId: 1 }, owner);
++    const first = await call(srv, 'POST', '/api/tables/1/kot', {}, owner);
++    assert.equal(first.status, 200);
++    const again = await call(srv, 'POST', '/api/tables/1/kot', {}, owner);
++    assert.equal(again.status, 400, 'nothing new should be refused');
++    const tickets = (await call(srv, 'GET', '/api/state', undefined, owner)).json.kots.filter(k => k.table === 1);
++    assert.equal(tickets.length, 1, 'only one ticket should exist');
++  } finally { await srv.stop(); }
++});
++
++test('a later send carries only the units added since the last send', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/tables/2/add', { menuId: 1 }, owner);
++    await call(srv, 'POST', '/api/tables/2/kot', {}, owner);
++    await call(srv, 'POST', '/api/tables/2/add', { menuId: 1 }, owner); // second plate of the same dish
++    await call(srv, 'POST', '/api/tables/2/add', { menuId: 2 }, owner); // a different dish
++    const sent = await call(srv, 'POST', '/api/tables/2/kot', {}, owner);
++    assert.equal(sent.status, 200);
++    const tickets = sent.json.kots.filter(k => k.table === 2);
++    assert.equal(tickets.length, 2);
++    const latest = tickets[tickets.length - 1].items;
++    assert.deepEqual(latest.map(i => [i.n, i.q]).sort(), [['Mushroom Soup', 1], ['Sarson da Saag', 1]].sort());
++  } finally { await srv.stop(); }
++});
++
++test('a kitchen punch counts as already sent, so a later send does not repeat it', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/kitchen/punch', { table: 3, menuId: 1, qty: 2 }, owner);
++    const sent = await call(srv, 'POST', '/api/tables/3/kot', {}, owner);
++    assert.equal(sent.status, 400, 'punched units must not go to the kitchen twice');
++  } finally { await srv.stop(); }
++});
++
++// ---------- sessions ----------
++
++test('a deleted staff login stops working straight away', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/users', { username: 'temp_cashier', password: CASHIER_PW, role: 'cashier' }, owner);
++    const temp = await login(srv, 'temp_cashier', CASHIER_PW);
++    assert.equal((await call(srv, 'GET', '/api/state', undefined, temp)).status, 200);
++    await call(srv, 'POST', '/api/users/delete', { username: 'temp_cashier' }, owner);
++    assert.equal((await call(srv, 'GET', '/api/state', undefined, temp)).status, 401);
++  } finally { await srv.stop(); }
++});
++
++test('changing a password signs out that user on other devices', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/users', { username: 'temp_cashier', password: CASHIER_PW, role: 'cashier' }, owner);
++    const phone = await login(srv, 'temp_cashier', CASHIER_PW);
++    const laptop = await login(srv, 'temp_cashier', CASHIER_PW);
++    const change = await call(srv, 'POST', '/api/password', { old: CASHIER_PW, new: 'newpass1234' }, laptop);
++    assert.equal(change.status, 200);
++    assert.equal((await call(srv, 'GET', '/api/state', undefined, phone)).status, 401, 'other device must be signed out');
++    assert.equal((await call(srv, 'GET', '/api/state', undefined, laptop)).status, 200, 'current device stays signed in');
++  } finally { await srv.stop(); }
++});
++
++test('login lockout is per client address, read from the last X-Forwarded-For entry', async () => {
++  const { srv } = await ownerServer();
++  try {
++    // Ten failures from one forwarded client should lock that client out...
++    for (let i = 0; i < 10; i++) {
++      await fetch(srv.base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7' }, body: JSON.stringify({ username: 'owner', password: 'wrong' + i }) });
++    }
++    const locked = await fetch(srv.base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.7' }, body: JSON.stringify({ username: 'owner', password: OWNER_PW }) });
++    assert.equal(locked.status, 429);
++    // ...but must not lock out a different client who is using the same proxy.
++    const other = await fetch(srv.base + '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.9' }, body: JSON.stringify({ username: 'owner', password: OWNER_PW }) });
++    assert.equal(other.status, 200);
++  } finally { await srv.stop(); }
++});
++
++// ---------- bookings and customers ----------
++
++const booking = (over = {}) => ({ name: 'Harpreet Kaur', phone: '9876543210', date: '2099-01-01', time: '7:00 pm', guests: '2', occasion: 'Dinner', ...over });
++
++test('a public booking cannot rename an existing guest', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/reservations', booking({ name: 'Harpreet Kaur' }));
++    await call(srv, 'POST', '/api/reservations', booking({ name: 'Impostor Name' }));
++    const cust = (await call(srv, 'GET', '/api/state', undefined, owner)).json.customers.find(c => c.phone === '9876543210');
++    assert.equal(cust.name, 'Harpreet Kaur');
++  } finally { await srv.stop(); }
++});
++
++test('Punjabi and Hindi names survive the request intact', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    const name = 'ਹਰਪ੍ਰੀਤ ਕੌਰ मनप्रीत';
++    const r = await call(srv, 'POST', '/api/reservations', booking({ name, phone: '9123456780' }));
++    assert.equal(r.status, 200);
++    const cust = (await call(srv, 'GET', '/api/state', undefined, owner)).json.customers.find(c => c.phone === '9123456780');
++    assert.equal(cust.name, name);
++  } finally { await srv.stop(); }
++});
++
++test('spreadsheet formulas in guest names are neutralised in CSV exports', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/reservations', booking({ name: '=HYPERLINK("http://evil.example")', phone: '9000000001' }));
++    const csv = await call(srv, 'GET', '/api/export.csv?type=customers', undefined, owner);
++    assert.equal(csv.status, 200);
++    const row = csv.text.split('\n').find(l => l.includes('9000000001'));
++    assert.ok(row, 'customer row present');
++    assert.ok(row.startsWith("\"'=HYPERLINK"), 'formula must start with an apostrophe: ' + row);
++  } finally { await srv.stop(); }
++});
++
++test('export dates must look like dates', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    const bad = await call(srv, 'GET', '/api/export.csv?type=bookings&date=2026-12-14"x', undefined, owner);
++    assert.equal(bad.status, 400);
++    const bad2 = await call(srv, 'GET', '/api/report.csv?date=../../etc', undefined, owner);
++    assert.equal(bad2.status, 400);
++  } finally { await srv.stop(); }
++});
++
++// ---------- roles ----------
++
++test('the crm role cannot mark kitchen tickets done', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/users', { username: 'crm_user', password: CASHIER_PW, role: 'crm' }, owner);
++    await call(srv, 'POST', '/api/tables/4/add', { menuId: 1 }, owner);
++    await call(srv, 'POST', '/api/tables/4/kot', {}, owner);
++    const ticketId = (await call(srv, 'GET', '/api/state', undefined, owner)).json.kots[0].id;
++    const crm = await login(srv, 'crm_user', CASHIER_PW);
++    assert.equal((await call(srv, 'POST', `/api/kots/${ticketId}/done`, {}, crm)).status, 403);
++    assert.equal((await call(srv, 'POST', `/api/kots/${ticketId}/done`, {}, owner)).status, 200);
++  } finally { await srv.stop(); }
++});
++
++test('the kitchen login does not see guest phone numbers', async () => {
++  const { srv, owner } = await ownerServer();
++  try {
++    await call(srv, 'POST', '/api/users', { username: 'kitchen_user', password: CASHIER_PW, role: 'kitchen' }, owner);
++    await call(srv, 'POST', '/api/tables/5/customer', { phone: '9555555555', name: 'Guest Name' }, owner);
++    const kitchen = await login(srv, 'kitchen_user', CASHIER_PW);
++    const table = (await call(srv, 'GET', '/api/state', undefined, kitchen)).json.tables.find(t => t.id === 5);
++    assert.equal(table.customerPhone, null);
++    assert.equal(table.customerName, null);
++  } finally { await srv.stop(); }
++});
++
++// ---------- payments ----------
++
++function signed(secret, body) {
++  return crypto.createHmac('sha256', secret).update(body).digest('hex');
++}
++
++test('a payment-link webhook is checked against the bill and capped at what is due', async () => {
++  const secret = 'whsec_test_123';
++  const dir = makeDataDir();
++  // First start creates the owner and the data file. Then add an open bill and a pending link.
++  let srv = await startServer(dir, { RAZORPAY_WEBHOOK_SECRET: secret });
++  await srv.stop();
++  const file = path.join(dir, 'data.json');
++  const db = JSON.parse(fs.readFileSync(file, 'utf8'));
++  db.tables[0].items = [{ n: 'Lassi', p: 100, q: 1, note: '', sent: 0 }]; // subtotal 100, GST 5, total 105
++  db.links.push({ id: 'plink_1', ref: 'T1-1', table: 1, amount: 105, status: 'pending', url: 'https://rzp.io/x', created: new Date().toISOString() });
++  fs.writeFileSync(file, JSON.stringify(db));
++
++  srv = await startServer(dir, { RAZORPAY_WEBHOOK_SECRET: secret });
++  try {
++    const event = {
++      event: 'payment_link.paid',
++      payload: {
++        payment_link: { entity: { id: 'plink_1', amount: 20000 } }, // Rs 200, more than the Rs 105 due
++        payment: { entity: { id: 'pay_1' } },
++      },
++    };
++    const body = JSON.stringify(event);
++    const bad = await fetch(srv.base + '/webhooks/razorpay', { method: 'POST', headers: { 'X-Razorpay-Signature': 'deadbeef' }, body });
++    assert.equal(bad.status, 400, 'a bad signature must be refused');
++
++    const good = await fetch(srv.base + '/webhooks/razorpay', { method: 'POST', headers: { 'X-Razorpay-Signature': signed(secret, body), 'X-Razorpay-Event-Id': 'evt_1' }, body });
++    assert.equal(good.status, 200);
++
++    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
++    const sales = saved.sales;
++    const billSale = sales.find(s => s.table === 1 && s.by === 'razorpay' && !s.note);
++    assert.ok(billSale, 'bill should be settled');
++    assert.equal(billSale.total, 105);
++    const flagged = sales.find(s => s.note && /more than the bill still due/.test(s.note));
++    assert.ok(flagged, 'the Rs 95 excess should be flagged for staff');
++    assert.equal(flagged.total, 95);
++  } finally { await srv.stop(); }
++});
++
++// ---------- data safety ----------
++
++test('a corrupt data file stops the server and is left untouched', async () => {
++  const dir = makeDataDir();
++  const file = path.join(dir, 'data.json');
++  const broken = '{"users":[{"username":"owner","role":"owner"';
++  fs.writeFileSync(file, broken);
++  const srv = await startServer(dir);
++  // Give a fixed server a few seconds to exit. Without this the test would hang forever.
++  const outcome = await Promise.race([
++    srv.exited,
++    new Promise(resolve => setTimeout(() => resolve('still running'), 3000)),
++  ]);
++  if (outcome === 'still running') await srv.stop();
++  assert.notEqual(outcome, 'still running', 'server should refuse to start');
++  assert.notEqual(outcome, 0, 'server should exit with an error');
++  assert.match(srv.stderr(), /data\.json is corrupt/);
++  assert.equal(fs.readFileSync(file, 'utf8'), broken, 'the damaged file must not be overwritten');
++});
