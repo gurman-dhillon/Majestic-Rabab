@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: majestic-rabab
+    runtime: node
+    plan: starter
+    buildCommand: echo "No build step needed"
+    startCommand: node server.js
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DATA_DIR
+        value: /var/data
+    disk:
+      name: rabab-data
+      mountPath: /var/data
+      sizeGB: 1
